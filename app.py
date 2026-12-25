@@ -6,6 +6,7 @@ it, and orientation (oblique included) lives on a BY_DIMENSION affine edge into 
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -26,31 +27,27 @@ from mikro.api.schema import (
     Blending,
     ColorMap,
     CoordinateAnchorInput,
-    CtStateInput,
-    DeviceStateInput,
     DimensionPartInput,
     File,
     LabelInput,
-    MrAcquisitionKind,
-    MrEncodingAxisInput,
-    MrScanningSequence,
-    MrStateInput,
     PartKind,
     PlacementValidity,
     PreferredView,
     ProjectionMode,
     Scene,
-    SettingInput,
     SourceFileInput,
     ValueHistogramInput,
+    ValueMeaningInput,
     ValueRelation,
 )
 from mikro.arkitekt.specs import EXTENSION
 from mikro.inputs.render import FALLBACK_COLORS, RGB_PRIMARIES, composite_graph, rgba
 from mikro.pyramid import axes_for
 
-from converter_metadata import device, devices, setting, settings, text
+from facts import facts_of
 from logos import declare_logos, logo_of
+from recorded import text
+from scan_recording import meaning, recorded
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +97,6 @@ HISTOGRAM_BUDGET_BYTES = 256 * 1024 * 1024
 # `unknown` is absent on purpose: `spatial_unit` assumes mm for it.
 SPATIAL_UNITS = {"meter": "meter", "mm": "millimeter", "micron": "micrometer"}
 SPATIAL_SYMBOLS = {"meter": "m", "millimeter": "mm", "micrometer": "um"}
-TEMPORAL_UNITS = {"sec": "s", "msec": "ms", "usec": "us"}
 
 # sform/qform code label -> the space the affine maps into.
 XFORM_SPACES = {
@@ -155,7 +151,7 @@ PROJECTIONS = {
 
 REDUCTIONS = ("max", "mean", "sum", "min", "nearest")
 
-# NIfTI names no modality, so the caller does; "none" records the header only.
+# NIfTI names no modality, so the caller does; "none" keeps the header only.
 MODALITIES = ("mr", "ct", "none")
 
 # Reverses (i, j, k) <-> (z, y, x); every matrix crossing conventions is conjugated by it.
@@ -176,13 +172,6 @@ def number(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return result if math.isfinite(result) else None
-
-
-def qty(value: Any, symbol: str | None) -> str | None:
-    magnitude = number(value)
-    if magnitude is None or symbol is None:
-        return None
-    return f"{magnitude:g} {symbol}"
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +195,8 @@ def jsonable(value: Any) -> Any:
         return value if math.isfinite(value) else None
     if isinstance(value, (list, tuple)):
         return [jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): jsonable(item) for key, item in value.items()}
     return value
 
 
@@ -217,8 +208,49 @@ def axis_codes(affine: Any) -> tuple[str, ...]:
         return ()
 
 
-def header_json(file: File, img: Any, note: str | None, sidecar: dict[str, Any] | None = None) -> str:
-    """Every header field (NIfTI-1 and -2 differ), the resolved affine and extensions."""
+def extension_json(extension: Any) -> dict[str, Any]:
+    """An extension whole: what is no text (DICOM, code 2) as base64."""
+    raw = extension.content.rstrip(b"\x00")  # padded to 16 bytes
+    out: dict[str, Any] = {"code": int(extension.get_code())}
+    try:
+        return out | {"content": raw.decode()}
+    except UnicodeDecodeError:
+        return out | {"base64": base64.b64encode(raw).decode()}
+
+
+def in_words(img: Any, volume: Volume) -> dict[str, Any]:
+    """What the header's codes mean, and what became of the values on the way."""
+    header = img.header
+    labels = nib.nifti1
+    slope, inter = volume.scaling
+    scaled = (slope, inter) != (1.0, 0.0)
+    try:
+        oblique = number(np.rad2deg(nib.affines.obliquity(np.asarray(img.affine))).max())
+    except Exception:  # a singular affine
+        oblique = None
+    order = int(header["slice_code"])
+    space, time = header.get_xyzt_units()
+    said = {
+        "sform": labels.xform_codes.label.get(int(header["sform_code"])),
+        "qform": labels.xform_codes.label.get(int(header["qform_code"])),
+        "obliquity_degrees": oblique,
+        "space_unit": space,
+        "time_unit": time,
+        "encoded_axes": dict(zip(("frequency", "phase", "slice"), map(dim_axis, header.get_dim_info()))),
+        "slice_order": labels.slice_order_codes.label.get(order) if order else None,
+        "intent": intent_label(header),
+        "datatype": labels.data_type_codes.label.get(int(header["datatype"])),
+        "uploaded_as": str(volume.data.dtype),
+        "scale_slope": slope if scaled else None,
+        "scale_intercept": inter if scaled else None,
+    }
+    return {key: value for key, value in said.items() if value is not None}
+
+
+def header_json(
+    file: File, img: Any, volume: Volume, note: str | None, sidecar: dict[str, Any] | None = None
+) -> str:
+    """Every header field (NIfTI-1 and -2 differ), the resolved affine, extensions and sidecar."""
     header = img.header
     payload: dict[str, Any] = {
         "source_file": file.name,
@@ -229,35 +261,21 @@ def header_json(file: File, img: Any, note: str | None, sidecar: dict[str, Any] 
         "array_axes": {"z": "k", "y": "j", "x": "i"},
         "world_axes": {"z": "superior", "y": "anterior", "x": "right"},
         "header": {key: jsonable(header[key]) for key in header.keys()},
+        "in_words": in_words(img, volume),
     }
     extensions = getattr(header, "extensions", None)
-    if extensions:  # BIDS sidecars, DICOM remnants, AFNI
-        payload["extensions"] = [
-            {"code": int(ext.get_code()), "content": text(ext.get_content())}
-            for ext in extensions
-        ]
+    if extensions:  # comments, AFNI's XML, DICOM, a sidecar
+        payload["extensions"] = [extension_json(extension) for extension in extensions]
     if note:
         payload["placement_note"] = note
     if sidecar:
-        payload["sidecar"] = jsonable(sidecar)
-    return json.dumps(payload)
+        payload["sidecar"] = sidecar
+    return json.dumps(jsonable(payload))
 
 
-def descrip_settings(header: Any) -> list[SettingInput]:
-    """``descrip`` split on ``key=value;`` (dcm2niix: ``TE=30;Time=12.00``), else kept whole."""
-    rendered = text(header["descrip"])
-    if not rendered:
-        return []
-    pairs = [part for part in rendered.split(";") if "=" in part]
-    if not pairs:
-        return settings(setting("description", string=rendered))
-    return settings(
-        *(
-            setting(key.strip().lower(), string=value.strip())
-            for key, value in (part.split("=", 1) for part in pairs)
-            if key.strip() and value.strip()
-        )
-    )
+def dim_axis(index: Any) -> str | None:
+    """A ``dim_info`` index (0, 1, 2 = i, j, k) as this array's axis name."""
+    return None if index is None else "xyz"[int(index)]
 
 
 def spatial_unit(header: Any) -> tuple[str, str | None]:
@@ -266,11 +284,6 @@ def spatial_unit(header: Any) -> tuple[str, str | None]:
     if known is not None:
         return known, None
     return "millimeter", "no spatial units in the header — millimeters assumed"
-
-
-def temporal_symbol(header: Any) -> str | None:
-    """No default: dim4 may also be hz/ppm/rads."""
-    return TEMPORAL_UNITS.get(header.get_xyzt_units()[1])
 
 
 def intent_label(header: Any) -> str | None:
@@ -489,221 +502,13 @@ def place(dataset: ArrayDataset, world: Any, plan: Placement) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Scanner state (NIfTI names no modality; MR is what the header's fields describe)
+# The scan
 # ---------------------------------------------------------------------------
 
 
-def dim_axis(index: Any) -> str | None:
-    """A ``dim_info`` index (0, 1, 2 = i, j, k) as this array's axis name."""
-    if index is None:
-        return None
-    return ("x", "y", "z")[int(index)] if 0 <= int(index) <= 2 else None
-
-
-def orientation_state(img: Any, plan: Placement) -> DeviceStateInput | None:
-    header = img.header
-    codes = axis_codes(img.affine)
-    obliquity = None
-    try:
-        obliquity = number(np.rad2deg(nib.affines.obliquity(np.asarray(img.affine))).max())
-    except Exception:
-        pass
-    return device(
-        "orientation",
-        "orientation",
-        setting("sform", string=nib.nifti1.xform_codes.label.get(int(header["sform_code"]))),
-        setting("qform", string=nib.nifti1.xform_codes.label.get(int(header["qform_code"]))),
-        setting("voxel axes (i, j, k)", string="".join(codes) if codes else None),
-        setting("obliquity", quantity=qty(obliquity, "degree")),
-        setting("placement", string=plan.note or plan.space),
-    )
-
-
-def acquisition_state(img: Any, file: File, data: xr.DataArray) -> DeviceStateInput | None:
-    header = img.header
-    seconds = temporal_symbol(header)
-    freq = header.get_dim_info()[0]
-    slice_code = int(header["slice_code"])
-    timed = "t" in data.dims
-    return device(
-        "acquisition",
-        "acquisition",
-        setting("source file", string=file.name),
-        setting("source file id", string=str(file.id)),
-        setting("frames", number=float(data.sizes["t"]) if timed else None),
-        setting("time offset", quantity=qty(header["toffset"] or None, seconds)),
-        setting("slice duration", quantity=qty(header["slice_duration"] or None, seconds)),
-        setting(
-            "slice order",
-            string=nib.nifti1.slice_order_codes.label.get(slice_code) if slice_code else None,
-        ),
-        setting("frequency encoding axis", string=dim_axis(freq)),
-        *descrip_settings(header),
-    )
-
-
-def encoding_state(img: Any, volume: Volume) -> DeviceStateInput | None:
-    """Recorded because the scaling was applied: the upload is ``slope * raw + inter``."""
-    header = img.header
-    slope, inter = volume.scaling
-    scaled = (slope, inter) != (1.0, 0.0)
-    return device(
-        "encoding",
-        "encoding",
-        setting("datatype", string=nib.nifti1.data_type_codes.label.get(int(header["datatype"]))),
-        setting("bits per voxel", number=number(header["bitpix"])),
-        setting("uploaded as", string=str(volume.data.dtype)),
-        setting("scale slope", number=slope if scaled else None),
-        setting("scale intercept", number=inter if scaled else None),
-        setting("intent", string=intent_label(header)),
-        setting("intent name", string=text(header["intent_name"])),
-    )
-
-
-def encoding_axis(index: Any, data: xr.DataArray) -> MrEncodingAxisInput | None:
-    """``dim_info`` names the axis only; the header has no polarity, so `reversed` is left unset."""
-    axis = dim_axis(index)
-    return MrEncodingAxisInput(axis=axis) if axis in data.dims else None
-
-
-def descrip_number(header: Any, key: str) -> float | None:
-    """A dcm2niix ``descrip`` value (``TE=30;Time=12.00;mb=4``) as a number."""
-    for item in descrip_settings(header):
-        if item.name == key:
-            try:
-                return float(item.text or "")
-            except ValueError:
-                return None
-    return None
-
-
-def file_devices(img: Any, plan: Placement, volume: Volume, file: File) -> list[DeviceStateInput]:
-    return devices(
-        acquisition_state(img, file, volume.data),
-        encoding_state(img, volume),
-        orientation_state(img, plan),
-    )
-
-
-# A BIDS sidecar (dcm2niix's scan.json) holds what the NIfTI header dropped. Times are
-# seconds, the field tesla, the frequency MHz, angles degrees; i/j/k are x/y/z here.
-BIDS_AXES = {"i": "x", "j": "y", "k": "z"}
-BIDS_SEQUENCES = {
-    "SE": MrScanningSequence.SPIN_ECHO,
-    "IR": MrScanningSequence.INVERSION_RECOVERY,
-    "GR": MrScanningSequence.GRADIENT_RECALLED,
-    "EP": MrScanningSequence.ECHO_PLANAR,
-    "RM": MrScanningSequence.RESEARCH,
-}
-BIDS_MR_DEVICES = {
-    "scanner": ("Manufacturer", "ManufacturersModelName", "DeviceSerialNumber", "SoftwareVersions", "StationName"),
-    "receive coil": ("ReceiveCoilName", "ReceiveCoilActiveElements", "CoilCombinationMethod"),
-    "transmit coil": ("TransmitCoilName",),
-    "sequence": ("SequenceVariant", "ScanOptions", "PulseSequenceDetails", "PartialFourier", "PixelBandwidth", "EchoTrainLength", "EffectiveEchoSpacing"),
-}  # fmt: skip
-BIDS_CT_DEVICES = {
-    "scanner": ("Manufacturer", "ManufacturersModelName", "DeviceSerialNumber", "SoftwareVersions", "StationName"),
-    "tube": ("FilterType", "FocalSpots"),
-    "reconstruction": ("ReconstructionDiameter", "DataCollectionDiameter", "ImageType"),
-}  # fmt: skip
-
-
-def bids_devices(sidecar: dict[str, Any], groups: dict[str, tuple[str, ...]]) -> list[DeviceStateInput]:
-    def one(key: str) -> SettingInput | None:
-        value = sidecar.get(key)
-        if isinstance(value, bool):
-            return setting(key, flag=value)
-        if isinstance(value, (int, float)):
-            return setting(key, number=number(value))
-        if isinstance(value, (list, tuple)):
-            value = ", ".join(str(item) for item in value)
-        return setting(key, string=text(value))
-
-    return devices(*(device(label, label, *(one(key) for key in keys)) for label, keys in groups.items()))
-
-
-def bids_axis(code: Any, data: xr.DataArray) -> MrEncodingAxisInput | None:
-    """``"j-"`` is the y axis, traversed against its index order."""
-    axis = BIDS_AXES.get(str(code or "")[:1])
-    if axis not in data.dims:
-        return None
-    return MrEncodingAxisInput(axis=axis, reversed=str(code).endswith("-"))
-
-
-def bids_mr(sidecar: dict[str, Any], data: xr.DataArray) -> dict[str, Any]:
-    """The MR facts a sidecar states, as `MrStateInput` fields; absent keys stay absent."""
-    codes = sidecar.get("ScanningSequence") or []
-    if isinstance(codes, str):
-        codes = codes.replace("\\", "_").split("_")
-    kind = {"2D": MrAcquisitionKind.TWO_D, "3D": MrAcquisitionKind.THREE_D}
-    facts = {
-        "field_strength": qty(sidecar.get("MagneticFieldStrength"), "T"),
-        "imaging_frequency": qty(sidecar.get("ImagingFrequency"), "MHz"),
-        "sequence": tuple(BIDS_SEQUENCES[c] for c in codes if c in BIDS_SEQUENCES) or None,
-        "sequence_name": text(sidecar.get("PulseSequenceName") or sidecar.get("SequenceName")),
-        "acquisition": kind.get(str(sidecar.get("MRAcquisitionType"))),
-        "repetition_time": qty(sidecar.get("RepetitionTime"), "s"),
-        "echo_time": qty(sidecar.get("EchoTime"), "s"),
-        "inversion_time": qty(sidecar.get("InversionTime"), "s"),
-        "flip_angle": qty(sidecar.get("FlipAngle"), "deg"),
-        "phase_encoding": bids_axis(sidecar.get("PhaseEncodingDirection"), data),
-        "slice_encoding": bids_axis(sidecar.get("SliceEncodingDirection"), data),
-        "total_readout_time": qty(sidecar.get("TotalReadoutTime"), "s"),
-        "in_plane_acceleration": number(sidecar.get("ParallelReductionFactorInPlane")),
-        "multiband_factor": int(sidecar["MultibandAccelerationFactor"]) if sidecar.get("MultibandAccelerationFactor") else None,
-    }  # fmt: skip
-    return {key: value for key, value in facts.items() if value is not None}
-
-
-def bids_ct(sidecar: dict[str, Any]) -> dict[str, Any]:
-    """The CT facts a dcm2niix sidecar states, under the DICOM keyword it kept."""
-    facts = {
-        "tube_voltage": qty(sidecar.get("XRayTubeVoltage") or sidecar.get("KVP"), "kV"),
-        "tube_current": qty(sidecar.get("XRayTubeCurrent"), "mA"),
-        "exposure_time": qty(sidecar.get("ExposureTime"), "s"),
-        "exposure": qty(sidecar.get("XRayExposure"), "mA*s"),
-        "slice_thickness": qty(sidecar.get("SliceThickness"), "mm"),
-        "convolution_kernel": text(sidecar.get("ConvolutionKernel")),
-        "gantry_tilt": qty(sidecar.get("GantryDetectorTilt"), "deg"),
-        "pitch": number(sidecar.get("SpiralPitchFactor")),
-        "dose_index": qty(sidecar.get("CTDIvol"), "mGy"),
-        "contrast_agent": text(sidecar.get("ContrastBolusAgent")),
-    }
-    return {key: value for key, value in facts.items() if value is not None}
-
-
-def mr_state(
-    img: Any, plan: Placement, volume: Volume, file: File, sidecar: dict[str, Any] | None = None
-) -> MrStateInput:
-    """Header facts, overridden by the sidecar's. Geometry is the affine edge: no origin, no voxel size."""
-    header = img.header
-    seconds = temporal_symbol(header)
-    _, phase, slice_axis = header.get_dim_info()
-    echo = descrip_number(header, "te")  # dcm2niix writes milliseconds
-    multiband = descrip_number(header, "mb")
-    facts: dict[str, Any] = {
-        # pixdim[4] is a repetition time only when the fourth dimension is time.
-        "repetition_time": qty(header["pixdim"][4] or None, seconds) if "t" in volume.data.dims else None,
-        "echo_time": qty(echo, "ms"),
-        "phase_encoding": encoding_axis(phase, volume.data),
-        "slice_encoding": encoding_axis(slice_axis, volume.data),
-        "multiband_factor": int(multiband) if multiband else None,
-    }
-    facts.update(bids_mr(sidecar or {}, volume.data))
-    return MrStateInput(
-        **facts,
-        devices=[*file_devices(img, plan, volume, file), *bids_devices(sidecar or {}, BIDS_MR_DEVICES)],
-    )
-
-
-def ct_state(
-    img: Any, plan: Placement, volume: Volume, file: File, sidecar: dict[str, Any] | None = None
-) -> CtStateInput:
-    """The header carries no tube or reconstruction facts: those come from the sidecar."""
-    return CtStateInput(
-        **bids_ct(sidecar or {}),
-        devices=[*file_devices(img, plan, volume, file), *bids_devices(sidecar or {}, BIDS_CT_DEVICES)],
-    )
+def is_calculated(img: Any, volume: Volume) -> bool:
+    """A statistic, a vector, labels or a colour: no scanner read these values."""
+    return volume.implicit_rgb or intent_label(img.header) not in (None, "time series")
 
 
 def origin_anchor(volume: Volume, file: File) -> CoordinateAnchorInput:
@@ -715,21 +520,14 @@ def origin_anchor(volume: Volume, file: File) -> CoordinateAnchorInput:
 
 
 def acquisition_anchor(
-    volume: Volume,
-    img: Any,
-    file: File,
-    plan: Placement,
-    modality: str = "mr",
-    sidecar: dict[str, Any] | None = None,
+    volume: Volume, img: Any, file: File, plan: Placement, sidecar: dict[str, Any] | None = None
 ) -> CoordinateAnchorInput:
-    """True of the whole dataset, so pinned to nothing."""
+    """The header, true of the whole dataset: pinned to nothing."""
     return CoordinateAnchorInput(
         axis_anchors=(),
         acquisition_metadata=AcquisitionMetadataInput(
-            metadata_string=header_json(file, img, plan.note, sidecar)
+            metadata_string=header_json(file, img, volume, plan.note, sidecar), format="nifti"
         ),
-        mr=mr_state(img, plan, volume, file, sidecar) if modality == "mr" else None,
-        ct=ct_state(img, plan, volume, file, sidecar) if modality == "ct" else None,
     )
 
 
@@ -825,12 +623,15 @@ def channel_specs(volume: Volume, pyramid: Sequence[xr.DataArray], img: Any) -> 
     return specs
 
 
-def channel_anchors(specs: Sequence[ChannelSpec]) -> list[CoordinateAnchorInput]:
+def channel_anchors(
+    specs: Sequence[ChannelSpec], means: ValueMeaningInput | None = None
+) -> list[CoordinateAnchorInput]:
     return [
         CoordinateAnchorInput(
             axis_anchors=(AxisAnchorInput(axis="c", value=spec.index),),
             value_histogram=spec.histogram,
             label=LabelInput(label=spec.label),
+            meaning=means,
         )
         for spec in specs
     ]
@@ -946,8 +747,8 @@ def open_nifti(path: str) -> Any:
     name="Convert NIfTI file to Dataset",
     description=(
         "Read a NIfTI file (.nii, .nii.gz) and upload it as a pyramided dataset, with "
-        "its full header, acquisition and encoding state, placed into its anatomical "
-        "space by the file's affine, obliquity included."
+        "its full header and how it was recorded, placed into its anatomical space by the "
+        "file's affine, obliquity included."
     ),
     collections=["conversion"],
     logo=logo_of("convert_nifti_file_to_dataset"),
@@ -973,7 +774,8 @@ def convert_nifti_file_to_dataset(
         stage_scene: Compose a scene over the placement.
         projection: mip, attenuated_mip, volume or isosurface.
         world_name: Name of the space, overriding the header's ("MNI152 (mm, RAS)").
-        modality: What scanned it (mr, ct, none): which scanner state the header is recorded as.
+        modality: What scanned it (mr, ct, none): none keeps the header and says nothing of a scanner.
+            A sidecar that names its modality wins over mr and ct.
         sidecar: The BIDS JSON beside the file (dcm2niix's scan.json): field strength, TE, flip
             angle, coils and the rest of what the NIfTI header dropped.
     """
@@ -996,6 +798,11 @@ def convert_nifti_file_to_dataset(
             logger.info("%s: %s", file.name, plan.note)
 
         volume = load_volume(img)
+        beside = read_sidecar(sidecar)
+        facts = facts_of(img, beside)
+        calculated = is_calculated(img, volume)
+        sizes = {str(axis): size for axis, size in volume.data.sizes.items()}
+        how = recorded(sizes, facts, modality, calculated=calculated)
         data = volume.data
         is_volume = data.sizes.get("z", 1) > 1
 
@@ -1012,10 +819,14 @@ def convert_nifti_file_to_dataset(
             name=file.name,
             axes=axes_for(data, types=volume.extra_types, long_names=AXIS_LONG_NAMES),
             anchors=[
-                acquisition_anchor(volume, img, file, plan, modality, read_sidecar(sidecar)),
+                acquisition_anchor(volume, img, file, plan, beside),
                 origin_anchor(volume, file),
-                *channel_anchors(specs),
+                *channel_anchors(specs, None if calculated else meaning(facts, modality)),
             ],
+            recorded_with=how.recorded_with,
+            recording=how.recording,
+            started_at=how.started_at,
+            stated=how.stated,
             source_files=[
                 SourceFileInput(
                     file=file.id,
