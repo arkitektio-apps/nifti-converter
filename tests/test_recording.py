@@ -129,9 +129,20 @@ def test_a_ct_by_its_sidecar():
 def test_the_metadata_keeps_the_header_and_every_extension_whole():
     raw = b"\x08\x00\x05\x00CS\n\x00ISO_IR 100\xff\xfe"
     img = image(extensions=[("comment", b"by hand"), (0, raw)])
-    kept = json.loads(M.header_json(SimpleNamespace(name="a.nii", id="1"), img, M.load_volume(img), None, EPI))
-    assert kept["sidecar"] == EPI
+    kept = json.loads(M.header_json(SimpleNamespace(name="a.nii", id="1"), img, M.load_volume(img), None))
     assert set(kept["header"]) == set(img.header.keys())
     comment, binary = kept["extensions"]
     assert comment["content"] == "by hand"
     assert M.base64.b64decode(binary["base64"]) == raw
+
+
+def test_each_file_keeps_what_it_says_itself():
+    kept = []
+    mikro = SimpleNamespace(set_file_metadata=lambda **said: kept.append(said))
+    img = image()
+    nifti, sidecar = SimpleNamespace(name="a.nii", id="1"), SimpleNamespace(name="a.json", id="2")
+    args = (img, M.load_volume(img), SimpleNamespace(note=None))
+    M.keep_records(mikro, nifti, *args, sidecar, EPI)
+    assert [(said["file"], said["format"]) for said in kept] == [("1", "nifti"), ("2", "bids")]
+    assert "sidecar" not in json.loads(kept[0]["metadata_string"])
+    assert json.loads(kept[1]["metadata_string"]) == EPI

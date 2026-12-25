@@ -20,7 +20,6 @@ import xarray as xr
 from arkitekt import App, DescriptorOperator, Requires, Task, run
 from mikro import Mikro, build_pyramid, canonical, scales_from, space_3d
 from mikro.api.schema import (
-    AcquisitionMetadataInput,
     ArrayDataset,
     AxisAnchorInput,
     AxisType,
@@ -247,10 +246,8 @@ def in_words(img: Any, volume: Volume) -> dict[str, Any]:
     return {key: value for key, value in said.items() if value is not None}
 
 
-def header_json(
-    file: File, img: Any, volume: Volume, note: str | None, sidecar: dict[str, Any] | None = None
-) -> str:
-    """Every header field (NIfTI-1 and -2 differ), the resolved affine, extensions and sidecar."""
+def header_json(file: File, img: Any, volume: Volume, note: str | None) -> str:
+    """Every header field (NIfTI-1 and -2 differ), the resolved affine and the extensions."""
     header = img.header
     payload: dict[str, Any] = {
         "source_file": file.name,
@@ -268,8 +265,6 @@ def header_json(
         payload["extensions"] = [extension_json(extension) for extension in extensions]
     if note:
         payload["placement_note"] = note
-    if sidecar:
-        payload["sidecar"] = sidecar
     return json.dumps(jsonable(payload))
 
 
@@ -519,16 +514,24 @@ def origin_anchor(volume: Volume, file: File) -> CoordinateAnchorInput:
     )
 
 
-def acquisition_anchor(
-    volume: Volume, img: Any, file: File, plan: Placement, sidecar: dict[str, Any] | None = None
-) -> CoordinateAnchorInput:
-    """The header, true of the whole dataset: pinned to nothing."""
-    return CoordinateAnchorInput(
-        axis_anchors=(),
-        acquisition_metadata=AcquisitionMetadataInput(
-            metadata_string=header_json(file, img, volume, plan.note, sidecar), format="nifti"
-        ),
+def keep_records(
+    mikro: Mikro,
+    file: File,
+    img: Any,
+    volume: Volume,
+    plan: Placement,
+    sidecar: File | None,
+    beside: dict[str, Any] | None,
+) -> None:
+    """What a file says is kept with that file: the header with the NIfTI, the BIDS JSON with
+    the sidecar. The dataset reaches both over its source files and carries no copy."""
+    mikro.set_file_metadata(
+        file=file.id, format="nifti", metadata_string=header_json(file, img, volume, plan.note)
     )
+    if sidecar is not None and beside is not None:
+        mikro.set_file_metadata(
+            file=sidecar.id, format="bids", metadata_string=json.dumps(jsonable(beside))
+        )
 
 
 def read_sidecar(sidecar: File | None) -> dict[str, Any] | None:
@@ -813,13 +816,13 @@ def convert_nifti_file_to_dataset(
         specs = channel_specs(volume, pyramid, img)
 
         task.progress(60, f"Uploading {data.dims} {tuple(data.shape)}")
+        keep_records(mikro, file, img, volume, plan, sidecar, beside)
         dataset = mikro.create_array_dataset(
             data=pyramid[0],
             scales=scales_from(pyramid, method),
             name=file.name,
             axes=axes_for(data, types=volume.extra_types, long_names=AXIS_LONG_NAMES),
             anchors=[
-                acquisition_anchor(volume, img, file, plan, beside),
                 origin_anchor(volume, file),
                 *channel_anchors(specs, None if calculated else meaning(facts, modality)),
             ],
@@ -836,7 +839,9 @@ def convert_nifti_file_to_dataset(
                         if volume.scaling == (1.0, 0.0)
                         else ValueRelation.TRANSFORMED
                     ),
-                )
+                ),
+                # Says how it was scanned and holds no values of it.
+                *([SourceFileInput(file=sidecar.id)] if sidecar is not None else []),
             ],
         )
 

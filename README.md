@@ -17,7 +17,8 @@ plus `levels`, `method` (pyramid reduction, `mean` by default), `stage_scene`,
 - With an sform/qform, the volume is placed into that space (`scanner anat`, `MNI152`, ...)
   by the full affine, oblique included. MNI152 and Talairach are shared spaces. Without
   one, it is placed by voxel size alone.
-- The whole header, its extensions and the sidecar are kept as JSON (`acquisitionMetadata`).
+- The whole header and its extensions are kept as JSON with the NIfTI file, and the sidecar's JSON with
+  the sidecar (`setFileMetadata`). The dataset names both as its source files.
 - There is one layer per channel. Statistical intents use a heat ramp, and the file's own
   `cal_min`/`cal_max` is used as the window when it is set.
 
