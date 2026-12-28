@@ -20,6 +20,7 @@ from itertools import pairwise
 from typing import Any
 
 import numpy as np
+from kanne.scalars import is_arbitrary_unit, parse_dimension, parse_unit
 from mikro.api.schema import (
     ClaimInput,
     ClaimKind,
@@ -638,6 +639,24 @@ QUANTITIES = {
 }
 
 
+#: What each is measured in: a unit of the dimension of one of these. The server refuses another.
+MEASURED_IN = {ValueQuantity.PHASE: ("rad",), ValueQuantity.FIELD_MAP: ("Hz", "T")}
+
+
+def unit_of(quantity: ValueQuantity, said: object) -> str | None:
+    """The unit a header names, where it is one, and one of this quantity: "arbitrary" is none."""
+    if not isinstance(said, str):
+        return None
+    try:
+        unit = parse_unit(said)
+        dimension = parse_dimension(unit)
+    except ValueError:
+        return None
+    units = MEASURED_IN.get(quantity)
+    fits = units is None or is_arbitrary_unit(unit) or dimension in {parse_dimension(one) for one in units}
+    return unit if fits else None
+
+
 def meaning(facts: Facts, modality: str) -> ValueMeaningInput | None:
     """What the numbers are, by what dcm2niix adds to the image type. The unit only where it is said."""
     codes = facts.codes("ImageType")
@@ -649,5 +668,5 @@ def meaning(facts: Facts, modality: str) -> ValueMeaningInput | None:
     found = {QUANTITIES[code] for code in codes if code in QUANTITIES}
     if kind != "mr" or len(found) != 1:
         return None
-    unit = facts.said.get("Units")
-    return ValueMeaningInput(quantity=found.pop(), unit=unit if isinstance(unit, str) and unit != "arbitrary" else None)
+    quantity = found.pop()
+    return ValueMeaningInput(quantity=quantity, unit=unit_of(quantity, facts.said.get("Units")))
