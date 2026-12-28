@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v0.2.1 (2026-12-28)
+
+### Bug Fixes
+
+- A header's unit is kept only where it is one, and fits the values
+  ([`6276baa`](https://github.com/arkitektio-apps/nifti-converter/commit/6276baaaabe689c31a98a39fc931c04549b02b45))
+
+### Build System
+
+- Needs kanne 2.8, which knows HU, and mikro 17.3
+  ([`9a8dfd4`](https://github.com/arkitektio-apps/nifti-converter/commit/9a8dfd4e3c0a686b20578b77f8611673a036b265))
+
+
 ## v0.2.0 (2026-12-26)
 
 ### Build System
